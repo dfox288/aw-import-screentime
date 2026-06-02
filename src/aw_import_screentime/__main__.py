@@ -199,19 +199,43 @@ class ActivityWatchSink:
             logger.debug("Bucket %s already exists (status=%s)", bucket_id, status)
         return bucket_id
 
+    @staticmethod
+    def _dedupe_key(e: Event) -> tuple:
+        """Stable identity for an event: (start ms-iso, app). iOS Screen Time
+        re-syncs the same events out of order, so a window re-import must not
+        re-insert ones already present — insert_events does no dedup itself."""
+        ts = e.timestamp
+        ts_key = ts.isoformat(timespec="milliseconds") if hasattr(ts, "isoformat") else str(ts)
+        return (ts_key, e.data.get("app") if isinstance(e.data, dict) else None)
+
     def emit(self, bucket: str, events: Sequence[Event]) -> int:
         """
-        Insert events into the given ActivityWatch bucket.
+        Insert events into the given ActivityWatch bucket, skipping any already
+        present (idempotent — safe to re-import an overlapping window).
 
         Returns:
-            The number of events inserted.
+            The number of *new* events inserted.
         """
+        events = list(events)
         if not events:
             return 0
-        # Insert all events in a single call (explicit list to avoid generator reuse).
-        self.client.insert_events(bucket, list(events))
-        logger.info("Inserted %d events into %s", len(events), bucket)
-        return len(events)
+        # Fetch what's already stored over this batch's span and skip duplicates.
+        start = min(e.timestamp for e in events)
+        end = max(e.timestamp + e.duration for e in events)
+        try:
+            existing = self.client.get_events(bucket, start=start, end=end, limit=-1)
+        except Exception as exc:  # noqa: BLE001 — a fetch failure must not lose data
+            logger.warning("dedup pre-fetch failed for %s (%s); inserting all", bucket, exc)
+            existing = []
+        seen = {self._dedupe_key(e) for e in existing}
+        fresh = [e for e in events if self._dedupe_key(e) not in seen]
+        if fresh:
+            self.client.insert_events(bucket, fresh)
+        logger.info(
+            "Inserted %d new events into %s (%d already present)",
+            len(fresh), bucket, len(events) - len(fresh),
+        )
+        return len(fresh)
 
 
 class NullSink:
